@@ -75,8 +75,10 @@ import { CreateMLCEngine } from "https://esm.run/@mlc-ai/web-llm";
 
 const MODEL_ID = "Qwen3-0.6B-q4f16_1-MLC";
 const CHUNK = 500, OVERLAP = 60, TOP_K = 3, MAX_CTX_CHARS = 1600, MAX_HIST_CHARS = 300;
-const SYSTEM = `你是文件問答助手。只能根據【文件片段】回答問題。
-規則：1.文件沒提到就回答「文件中找不到相關資訊」。2.不可使用文件以外的知識或自行推測。3.不可捏造數字、日期、名稱。4.使用繁體中文，簡潔回答。`;
+const SYSTEM = `你是文件問答助手。請仔細閱讀使用者提供的文件片段，從中找出與問題相關的內容，直接整理成答案。
+回答時優先引用片段中的原文重點，使用繁體中文，簡潔清楚。
+不可加入片段以外的資訊，也不可捏造數字、日期、名稱。
+只有在片段內容與問題完全無關時，才說明「文件中找不到相關資訊」。`;
 
 const $ = id => document.getElementById(id);
 const state = { engine:null, busy:false, docs:[], chunks:[], df:{}, avgLen:1, history:[] };
@@ -212,7 +214,7 @@ async function ask(){
     const messages=[
       {role:"system",content:SYSTEM},
       ...hist,
-      {role:"user",content:`【文件片段】\n${ctx}\n【問題】${q}\n\n請只根據上述文件片段回答。/no_think`}
+      {role:"user",content:`以下是相關的文件片段：\n\n${ctx}\n根據以上片段，請回答這個問題：${q} /no_think`}
     ];
     let out="";
     const stream=await state.engine.chat.completions.create({
@@ -225,7 +227,7 @@ async function ask(){
     }
     out=clean(out)||"沒有產生內容，請換個問法。";
     bubble.textContent=out;
-    state.history.push({role:"user",content:q},{role:"assistant",content:out});
+    if(!out.includes("找不到")) state.history.push({role:"user",content:q},{role:"assistant",content:out});
     const det=document.createElement("details"); det.className="src";
     det.innerHTML="<summary>參考片段（"+used.length+"）</summary>";
     used.forEach(u=>{ const d=document.createElement("div"); d.textContent=`${u.src}：${u.text}`; det.appendChild(d); });
