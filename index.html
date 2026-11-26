@@ -1,0 +1,241 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>文件問答 · 本機 RAG</title>
+<style>
+*{box-sizing:border-box}
+:root{--bg:#f3f6fa;--panel:#fff;--border:#d9e1ea;--text:#17212b;--muted:#667585;--primary:#1769aa;--danger:#c0392b;--ok:#16834b}
+body{margin:0;background:var(--bg);color:var(--text);font-family:"Noto Sans TC","Microsoft JhengHei",Arial,sans-serif;line-height:1.6}
+button,input,textarea{font:inherit}
+header{background:linear-gradient(135deg,#123c5c,#1769aa);color:#fff;padding:18px 20px}
+header h1{margin:0;font-size:22px}
+header div{font-size:13px;opacity:.88}
+main{max-width:1000px;margin:18px auto;padding:0 14px;display:grid;grid-template-columns:300px 1fr;gap:16px}
+.panel{background:var(--panel);border:1px solid var(--border);border-radius:12px;padding:14px;margin-bottom:14px}
+.panel h2{margin:0 0 10px;font-size:15px}
+.btn{border:0;border-radius:8px;padding:8px 14px;font-weight:700;background:var(--primary);color:#fff;cursor:pointer}
+.btn.sec{background:#eef2f6;color:#263746;border:1px solid #d5dde5}
+.btn:disabled{opacity:.5;cursor:not-allowed}
+.dot{display:inline-block;width:10px;height:10px;border-radius:50%;background:#9aa7b3;margin-right:6px}
+.dot.loading{background:#d99300}.dot.ready{background:var(--ok)}.dot.error{background:var(--danger)}
+.bar{height:6px;background:#e6ebf0;border-radius:9px;overflow:hidden;margin-top:8px}
+.bar i{display:block;height:100%;width:0;background:var(--primary);transition:width .2s}
+.small{font-size:12px;color:var(--muted);margin-top:6px}
+.drop{border:2px dashed #b8c7d6;border-radius:10px;padding:18px;text-align:center;color:var(--muted);cursor:pointer;font-size:14px}
+.drop.over{background:#eef6fd;border-color:var(--primary)}
+.file{display:flex;justify-content:space-between;gap:8px;font-size:13px;padding:6px 0;border-bottom:1px solid #eef2f6}
+.file button{border:0;background:none;color:var(--danger);cursor:pointer}
+#chat{height:60vh;overflow-y:auto;padding:4px}
+.msg{margin:10px 0;display:flex}
+.msg.user{justify-content:flex-end}
+.bubble{max-width:85%;padding:10px 13px;border-radius:12px;white-space:pre-wrap;word-break:break-word;font-size:15px}
+.user .bubble{background:var(--primary);color:#fff}
+.ai .bubble{background:#f1f5f9;border:1px solid var(--border)}
+details.src{margin-top:6px;font-size:12px;color:var(--muted)}
+details.src div{margin-top:4px;padding:6px;background:#fff;border-radius:6px;border:1px solid var(--border)}
+.inputrow{display:flex;gap:8px;margin-top:10px}
+textarea{flex:1;border:1px solid #cbd5df;border-radius:9px;padding:10px;resize:none;height:48px}
+@media(max-width:800px){main{grid-template-columns:1fr}#chat{height:50vh}}
+</style>
+</head>
+<body>
+<header><h1>📚 文件問答 · 本機 RAG</h1><div>WebLLM Qwen3-0.6B｜文件只在瀏覽器內處理，不會上傳</div></header>
+<main>
+<aside>
+  <div class="panel">
+    <h2>1. AI 模型</h2>
+    <button id="loadBtn" class="btn">🚀 載入 AI</button>
+    <div style="margin-top:10px;font-size:13px"><span id="dot" class="dot"></span><b id="st">尚未載入</b></div>
+    <div class="bar"><i id="bar"></i></div>
+    <div id="pt" class="small">Qwen3-0.6B-q4f16_1-MLC</div>
+  </div>
+  <div class="panel">
+    <h2>2. 上傳文件</h2>
+    <div id="drop" class="drop">點擊或拖曳檔案到這裡<br><span class="small">txt / md / csv / json / pdf / docx</span></div>
+    <input id="file" type="file" multiple hidden accept=".txt,.md,.csv,.json,.log,.pdf,.docx" />
+    <div id="files"></div>
+    <div id="stat" class="small">尚無文件</div>
+  </div>
+</aside>
+<section class="panel">
+  <h2>3. 對話（只根據文件回答）</h2>
+  <div id="chat"></div>
+  <div class="inputrow">
+    <textarea id="q" placeholder="輸入問題，Enter 送出（Shift+Enter 換行）"></textarea>
+    <button id="send" class="btn" disabled>送出</button>
+  </div>
+  <div class="small">上下文預算：檢索片段約 1500 字 + 最近 1 輪對話，模型視窗 4096 tokens。</div>
+</section>
+</main>
+
+<script type="module">
+import { CreateMLCEngine } from "https://esm.run/@mlc-ai/web-llm";
+
+const MODEL_ID = "Qwen3-0.6B-q4f16_1-MLC";
+const CHUNK = 500, OVERLAP = 60, TOP_K = 3, MAX_CTX_CHARS = 1600, MAX_HIST_CHARS = 300;
+const SYSTEM = `你是文件問答助手。只能根據【文件片段】回答問題。
+規則：1.文件沒提到就回答「文件中找不到相關資訊」。2.不可使用文件以外的知識或自行推測。3.不可捏造數字、日期、名稱。4.使用繁體中文，簡潔回答。`;
+
+const $ = id => document.getElementById(id);
+const state = { engine:null, busy:false, docs:[], chunks:[], df:{}, avgLen:1, history:[] };
+
+function setStatus(t,c=""){ $("st").textContent=t; $("dot").className="dot "+c; }
+function updateSend(){ $("send").disabled = !state.engine || state.busy || !state.chunks.length; }
+
+// ---------- 載入模型 ----------
+$("loadBtn").onclick = async () => {
+  if (state.engine || state.busy) return;
+  if (!navigator.gpu) { setStatus("此瀏覽器沒有 WebGPU","error"); return; }
+  state.busy = true; $("loadBtn").disabled = true; setStatus("載入中...","loading");
+  try {
+    state.engine = await CreateMLCEngine(MODEL_ID, {
+      initProgressCallback: p => { $("bar").style.width=((p.progress||0)*100)+"%"; $("pt").textContent=p.text||""; }
+    });
+    setStatus("AI 已就緒","ready"); $("bar").style.width="100%";
+  } catch(e){ console.error(e); setStatus("載入失敗","error"); $("pt").textContent=e.message||String(e); $("loadBtn").disabled=false; }
+  state.busy=false; updateSend();
+};
+
+// ---------- 檔案讀取 ----------
+function loadScript(src){ return new Promise((res,rej)=>{ const s=document.createElement("script"); s.src=src; s.onload=res; s.onerror=rej; document.head.appendChild(s); }); }
+async function readFile(f){
+  const ext = f.name.split(".").pop().toLowerCase();
+  if (["txt","md","csv","json","log"].includes(ext)) return await f.text();
+  if (ext==="pdf"){
+    if(!window.pdfjsLib){ await loadScript("https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js");
+      pdfjsLib.GlobalWorkerOptions.workerSrc="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js"; }
+    const pdf = await pdfjsLib.getDocument({data:await f.arrayBuffer()}).promise;
+    let out="";
+    for(let i=1;i<=pdf.numPages;i++){ const pg=await pdf.getPage(i); const tc=await pg.getTextContent(); out+=tc.items.map(x=>x.str).join(" ")+"\n\n"; }
+    return out;
+  }
+  if (ext==="docx"){
+    if(!window.mammoth) await loadScript("https://cdnjs.cloudflare.com/ajax/libs/mammoth/1.6.0/mammoth.browser.min.js");
+    return (await mammoth.extractRawText({arrayBuffer:await f.arrayBuffer()})).value;
+  }
+  throw new Error("不支援的格式：" + ext);
+}
+
+// ---------- 切段 + BM25 ----------
+function splitChunks(text, name){
+  const paras = text.replace(/\r/g,"").split(/\n\s*\n|\n/).map(s=>s.trim()).filter(Boolean);
+  const out=[]; let cur="";
+  const push=()=>{ if(cur.trim()) out.push({text:cur.trim(), src:name}); };
+  for(const p of paras){
+    if((cur+p).length<=CHUNK){ cur += (cur?"\n":"")+p; continue; }
+    push(); cur = cur.slice(-OVERLAP);
+    let rest=p;
+    while(rest.length>CHUNK){ out.push({text:rest.slice(0,CHUNK),src:name}); rest=rest.slice(CHUNK-OVERLAP); }
+    cur = rest;
+  }
+  push(); return out;
+}
+function tokenize(s){
+  s=s.toLowerCase(); const t=[];
+  (s.match(/[a-z0-9]+/g)||[]).forEach(w=>t.push(w));
+  const cjk = s.match(/[\u4e00-\u9fff]+/g)||[];
+  for(const seg of cjk){ for(let i=0;i<seg.length;i++){ t.push(seg[i]); if(i<seg.length-1) t.push(seg.slice(i,i+2)); } }
+  return t;
+}
+function rebuildIndex(){
+  state.chunks = state.docs.flatMap(d=>d.chunks); state.df={}; let total=0;
+  for(const c of state.chunks){
+    c.tf={}; const tk=tokenize(c.text); c.len=tk.length; total+=c.len;
+    tk.forEach(w=>c.tf[w]=(c.tf[w]||0)+1);
+    Object.keys(c.tf).forEach(w=>state.df[w]=(state.df[w]||0)+1);
+  }
+  state.avgLen = total/(state.chunks.length||1);
+  $("stat").textContent = state.docs.length ? `${state.docs.length} 份文件 / ${state.chunks.length} 個片段` : "尚無文件";
+  renderFiles(); updateSend();
+}
+function search(q){
+  const qt=[...new Set(tokenize(q))], N=state.chunks.length, k1=1.5, b=.75;
+  return state.chunks.map(c=>{
+    let s=0;
+    for(const w of qt){ const f=c.tf[w]; if(!f) continue;
+      const idf=Math.log(1+(N-state.df[w]+.5)/(state.df[w]+.5));
+      s+=idf*f*(k1+1)/(f+k1*(1-b+b*c.len/state.avgLen)); }
+    return {c,s};
+  }).filter(x=>x.s>0).sort((a,b)=>b.s-a.s).slice(0,TOP_K).map(x=>x.c);
+}
+
+// ---------- 上傳 UI ----------
+function renderFiles(){
+  $("files").innerHTML="";
+  state.docs.forEach((d,i)=>{
+    const el=document.createElement("div"); el.className="file";
+    el.innerHTML=`<span></span><button title="移除">✕</button>`;
+    el.firstChild.textContent=`${d.name}（${d.chunks.length}段）`;
+    el.lastChild.onclick=()=>{ state.docs.splice(i,1); rebuildIndex(); };
+    $("files").appendChild(el);
+  });
+}
+async function addFiles(list){
+  for(const f of list){
+    try{
+      $("stat").textContent="讀取中："+f.name;
+      const text=await readFile(f);
+      if(!text.trim()) throw new Error("讀不到文字（可能是掃描版 PDF）");
+      state.docs.push({name:f.name, chunks:splitChunks(text,f.name)});
+    }catch(e){ alert(f.name+"：\n"+(e.message||e)); }
+  }
+  rebuildIndex();
+}
+$("drop").onclick=()=>$("file").click();
+$("file").onchange=e=>{ addFiles([...e.target.files]); e.target.value=""; };
+$("drop").ondragover=e=>{e.preventDefault();$("drop").classList.add("over");};
+$("drop").ondragleave=()=>$("drop").classList.remove("over");
+$("drop").ondrop=e=>{e.preventDefault();$("drop").classList.remove("over");addFiles([...e.dataTransfer.files]);};
+
+// ---------- 對話 ----------
+function addMsg(role,text){
+  const m=document.createElement("div"); m.className="msg "+role;
+  const b=document.createElement("div"); b.className="bubble"; b.textContent=text;
+  m.appendChild(b); $("chat").appendChild(m); $("chat").scrollTop=$("chat").scrollHeight; return b;
+}
+const clean = t => String(t||"").replace(/<think>[\s\S]*?(<\/think>|$)/gi,"").trim();
+
+async function ask(){
+  const q=$("q").value.trim();
+  if(!q||state.busy||!state.engine||!state.chunks.length) return;
+  $("q").value=""; state.busy=true; updateSend();
+  addMsg("user",q);
+  const bubble=addMsg("ai","思考中…");
+  try{
+    const hits=search(q);
+    if(!hits.length){ bubble.textContent="文件中找不到相關資訊。"; state.busy=false; updateSend(); return; }
+    let ctx="", used=[];
+    for(const h of hits){ const part=`[來源：${h.src}]\n${h.text}\n\n`; if((ctx+part).length>MAX_CTX_CHARS) break; ctx+=part; used.push(h); }
+    const hist=state.history.slice(-2).map(m=>({role:m.role,content:m.content.slice(0,MAX_HIST_CHARS)}));
+    const messages=[
+      {role:"system",content:SYSTEM},
+      ...hist,
+      {role:"user",content:`【文件片段】\n${ctx}\n【問題】${q}\n\n請只根據上述文件片段回答。/no_think`}
+    ];
+    let out="";
+    const stream=await state.engine.chat.completions.create({
+      messages, stream:true, temperature:0.2, max_tokens:700,
+      extra_body:{enable_thinking:false}
+    });
+    for await(const ch of stream){
+      const d=ch?.choices?.[0]?.delta?.content||""; if(!d) continue;
+      out+=d; bubble.textContent=clean(out)||"思考中…"; $("chat").scrollTop=$("chat").scrollHeight;
+    }
+    out=clean(out)||"沒有產生內容，請換個問法。";
+    bubble.textContent=out;
+    state.history.push({role:"user",content:q},{role:"assistant",content:out});
+    const det=document.createElement("details"); det.className="src";
+    det.innerHTML="<summary>參考片段（"+used.length+"）</summary>";
+    used.forEach(u=>{ const d=document.createElement("div"); d.textContent=`${u.src}：${u.text}`; det.appendChild(d); });
+    bubble.appendChild(det);
+  }catch(e){ console.error(e); bubble.textContent="錯誤："+(e.message||e); }
+  state.busy=false; updateSend();
+}
+$("send").onclick=ask;
+$("q").addEventListener("keydown",e=>{ if(e.key==="Enter"&&!e.shiftKey&&!e.isComposing){ e.preventDefault(); ask(); } });
+addMsg("ai","1. 先按「載入 AI」\n2. 上傳文件\n3. 開始提問，我只會根據文件回答。");
+</script>
+</body>
+</html>
